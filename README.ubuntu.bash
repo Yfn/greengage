@@ -81,5 +81,5 @@ else
   apt-get install -y \
     python3-pip \
     python-is-python3;
-  python -m pip install future==1.0.0
+  python -m pip install future==1.0.0 --break-system-packages
 fi
