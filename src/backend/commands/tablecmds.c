@@ -118,6 +118,7 @@
 #include "utils/memutils.h"
 #include "utils/metrics_utils.h"
 #include "utils/relcache.h"
+#include "utils/guc.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/tqual.h"
@@ -2253,6 +2254,21 @@ MergeAttributes(List *schema, List *supers, char relpersistence, bool isPartitio
 		 */
 		relation = heap_openrv(parent, ShareUpdateExclusiveLock);
 
+		/*
+		 * We do not allow partitioned tables and partitions to participate in
+		 * regular inheritance.
+		 */
+		if (!isPartitioned && rel_is_partitioned(RelationGetRelid(relation)))
+			ereport(ERROR,
+					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+					 errmsg("cannot inherit from partitioned table \"%s\"",
+							RelationGetRelationName(relation))));
+		if (!isPartitioned && rel_is_child_partition(RelationGetRelid(relation)))
+			ereport(ERROR,
+					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+					 errmsg("cannot inherit from partition \"%s\"",
+							RelationGetRelationName(relation))));
+
 		if (relation->rd_rel->relkind != RELKIND_RELATION)
 			ereport(ERROR,
 					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
@@ -3309,7 +3325,6 @@ RenameRelation(RenameStmt *stmt)
 {
 	Oid			relid;
 	Relation	targetrelation;
-	char	   *oldrelname;
 
 	/*
 	 * Grab an exclusive lock on the target table, index, sequence, view,
@@ -3345,7 +3360,6 @@ RenameRelation(RenameStmt *stmt)
 		targetrelation = fake_relation_open(relid);
 	else
 		targetrelation = relation_open(relid, AccessExclusiveLock);
-	oldrelname = RelationGetRelationName(targetrelation);
 
 	/* if this is a child table of a partitioning configuration, complain */
 	if (rel_is_child_partition(relid) && !stmt->bAllowPartn)
@@ -3366,73 +3380,6 @@ RenameRelation(RenameStmt *stmt)
 
 	/* Do the work */
 	RenameRelationInternal(relid, stmt->newname, false);
-
-	/* MPP-3059: recursive rename of partitioned table */
-	/* Note: the top-level RENAME has bAllowPartn=FALSE, while the
-	 * generated statements from this block set it to TRUE.  That way,
-	 * the rename of each partition is allowed, but this block doesn't
-	 * get invoked recursively.
-	 */
-	if (!rel_is_child_partition(relid) && !stmt->bAllowPartn &&
-		(Gp_role == GP_ROLE_DISPATCH))
-	{
-		PartitionNode *pNode;
-
-		pNode = RelationBuildPartitionDescByOid(relid, false);
-
-		if (pNode)
-		{
-			RenameStmt 			   	*renStmt 	 = makeNode(RenameStmt);
-			DestReceiver 		   	*dest  		 = None_Receiver;
-			List 					*renList 	 = NIL;
-			int 					 skipped 	 = 0;
-			int 					 renamed 	 = 0;
-
-			renStmt->renameType = OBJECT_TABLE;
-			renStmt->subname = NULL;
-			renStmt->bAllowPartn = true; /* allow rename of partitions */
-
-			/* rename the children as well */
-			renList = atpxRenameList(pNode, oldrelname, stmt->newname, &skipped);
-
-			/* process children if there are any */
-			if (renList)
-			{
-				ListCell 		*lc;
-
-				foreach(lc, renList)
-				{
-					ListCell 		*lc2;
-					List  			*lpair = lfirst(lc);
-
-					lc2 = list_head(lpair);
-
-					renStmt->relation = (RangeVar *)lfirst(lc2);
-					lc2 = lnext(lc2);
-					renStmt->newname = (char *)lfirst(lc2);
-
-					ProcessUtility((Node *) renStmt,
-								   synthetic_sql,
-								   PROCESS_UTILITY_QUERY,
-								   NULL,
-								   dest,
-								   NULL);
-					renamed++;
-				}
-
-				/* MPP-3542: warn when skip child partitions */
-				if (skipped)
-				{
-					ereport(WARNING,
-							(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-									errmsg("renamed %d partitions, "
-										   "skipped %d child partitions "
-										   "due to name truncation",
-										   renamed, skipped)));
-				}
-			}
-		}
-	}
 
 	/*
 	 * Close rel, but keep exclusive lock!
@@ -5018,15 +4965,18 @@ ATPrepCmd(List **wqueue, Relation rel, AlterTableCmd *cmd,
 									rel->rd_att->attrs[attnum - 1]->atttypid;
 							int32 typmod =
 									rel->rd_att->attrs[attnum - 1]->atttypmod;
+							Oid collation =
+									rel->rd_att->attrs[attnum - 1]->attcollation;
 							char parkind = prule1->pNode->part->parkind;
 							PartitionByType t = (parkind == 'r') ?
 												 PARTTYP_RANGE : PARTTYP_LIST;
 
-							n = coerce_partition_value_to_const(NULL,
-																n,
-																typid,
-																typmod,
-																t);
+							n = coerce_partition_value_to_collated_const(NULL,
+																		 n,
+																		 typid,
+																		 typmod,
+																		 t,
+																		 collation);
 
 							lfirst(lc2) = n;
 
@@ -5220,7 +5170,7 @@ ATPrepCmd(List **wqueue, Relation rel, AlterTableCmd *cmd,
 						{
 							Insist(exprType((Node *)n) == exprType((Node *)start));
 							res = OidFunctionCall2Coll(funcid,
-													   atval->constcollid,
+													   start->constcollid,
 													   start->constvalue,
 													   atval->constvalue);
 
@@ -5247,7 +5197,7 @@ ATPrepCmd(List **wqueue, Relation rel, AlterTableCmd *cmd,
 							{
 								end = linitial((List *)prule1->topRule->parrangeend);
 								res = OidFunctionCall2Coll(funcid,
-														   atval->constcollid,
+														   end->constcollid,
 														   atval->constvalue,
 														   end->constvalue);
 
@@ -13683,6 +13633,19 @@ ATExecAddInherit(Relation child_rel, Node *node, LOCKMODE lockmode)
 				 errmsg("cannot inherit from temporary relation \"%s\"",
 						RelationGetRelationName(parent_rel))));
 
+	/* Prevent partitioned tables from becoming inheritance parents */
+	if (!is_partition && rel_is_partitioned(RelationGetRelid(parent_rel)))
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("cannot inherit from partitioned table \"%s\"",
+						parent->relname)));
+
+	/* Likewise for partitions */
+	if (!is_partition && rel_is_child_partition(RelationGetRelid(parent_rel)))
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("cannot inherit from a partition")));
+
 	if (is_partition)
 	{
 		/* lookup all attrs */
@@ -15023,6 +14986,20 @@ ATExecExpandTable(List **wqueue, Relation rel, AlterTableCmd *cmd)
 			(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 			errmsg("permission denied: \"%s\" is a system catalog", RelationGetRelationName(rel))));
 
+	/*
+	 * synchronous_commit can be "off" at the session or cluster level for
+	 * reasons unrelated to this command. With it off, a segment's commit never
+	 * waits for its mirror to acknowledge the redistributed data, so a primary
+	 * crash immediately followed by an automatic mirror promotion can silently
+	 * lose/duplicate the rows this command just moved, if not all WAL was sent
+	 * to the mirror.
+	 * Therefore, forbid operation if synchronous_commit is not fully enabled.
+	 */
+	if (synchronous_commit != SYNCHRONOUS_COMMIT_ON)
+		ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("synchronous_commit should be enabled during EXPAND")));
+
 	oldContext = MemoryContextSwitchTo(GetMemoryChunkContext(rel));
 	newPolicy = GpPolicyCopy(policy);
 	MemoryContextSwitchTo(oldContext);
@@ -15365,6 +15342,17 @@ ATExecSetDistributedBy(Relation rel, Node *node, AlterTableCmd *cmd)
 		ereport(ERROR,
 			(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 			errmsg("permission denied: \"%s\" is a system catalog", RelationGetRelationName(rel))));
+
+	/*
+	 * Like ATExecExpandTable, this command can rewrite and redistribute the
+	 * table's data via an internal CTAS. See the comment there.
+	 * And, forbid operation if synchronous_commit is not fully enabled here
+	 * as well.
+	 */
+	if (synchronous_commit != SYNCHRONOUS_COMMIT_ON)
+		ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("synchronous_commit should be enabled during SET DISTRIBUTED BY")));
 
 	Assert(PointerIsValid(node));
 	Assert(IsA(node, List));
@@ -17201,7 +17189,6 @@ ATPExecPartRename(Relation rel,
 		Relation				 part_rel;
 		HeapTuple				 tuple;
 		Form_pg_partition_rule	 pgrule;
-		List 					*renList 	 = NIL;
 		int 					 skipped 	 = 0;
 		int 					 renamed 	 = 0;
 
@@ -17276,9 +17263,6 @@ ATPExecPartRename(Relation rel,
 		else
 				pNode = NULL;
 
-		/* rename the children as well */
-		renList = atpxRenameList(pNode, targetrelname, relname, &skipped);
-
 		part_rel = heap_open(PartitionRuleRelationId, RowExclusiveLock);
 
 		tuple = SearchSysCacheCopy1(PARTRULEOID,
@@ -17302,31 +17286,8 @@ ATPExecPartRename(Relation rel,
 					   dest,
 					   NULL);
 
-		/* process children if there are any */
-		if (renList)
-		{
-			ListCell 		*lc;
-
-			foreach(lc, renList)
-			{
-				ListCell 		*lc2;
-				List  			*lpair = lfirst(lc);
-
-				lc2 = list_head(lpair);
-
-				renStmt->relation = (RangeVar *)lfirst(lc2);
-				lc2 = lnext(lc2);
-				renStmt->newname = (char *)lfirst(lc2);
-
-				ProcessUtility((Node *) renStmt,
-							   synthetic_sql,
-							   PROCESS_UTILITY_SUBCOMMAND,
-							   NULL,
-							   dest,
-							   NULL);
-				renamed++;
-			}
-		}
+		RenamePartitionChildren(pNode, targetrelname, relname,
+							 PROCESS_UTILITY_SUBCOMMAND, &renamed, &skipped);
 
 		/* MPP-6929: metadata tracking */
 		MetaTrackUpdObject(RelationRelationId,
@@ -17349,7 +17310,7 @@ ATPExecPartRename(Relation rel,
 		{
 			ereport(WARNING,
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-					 errmsg("renamed %d partitions, skipped %d child partitions due to name truncation",
+					 errmsg("renamed %d partitions, skipped %d child partitions with custom names",
 							renamed, skipped)));
 		}
 

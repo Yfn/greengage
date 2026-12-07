@@ -1,4 +1,4 @@
-# Release creation workflow
+# .github/workflows/greengage-release.yml
 name: Greengage release
 
 on:
@@ -10,16 +10,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-        - artifact_name: deb-packages
-          extensions:    deb ddeb
+        target_os_version:
+        - '22.04'
+        - '24.04'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       actions: read
     steps:
       - name: Upload packages to release
-        uses: greengagedb/greengage-ci/.github/actions/upload-pkgs-to-release@v27
+        uses: greengagedb/greengage-ci/.github/actions/upload-pkgs-to-release@v45
         with:
-          extensions: ${{ matrix.extensions }}
-          artifact_name: ${{ matrix.artifact_name }}
+          target_os:         ubuntu
+          extensions:        deb ddeb
+          artifact_prefix:   Package
+          target_os_version: ${{ matrix.target_os_version }}

@@ -14,7 +14,12 @@ import glob
 import json
 import os
 import re
-import pipes
+
+try:
+    from shlex import quote
+except ImportError:
+    from pipes import quote
+
 import platform
 import shutil
 import socket
@@ -427,6 +432,7 @@ def impl(context, env_var):
 
 
 @given('all files in pg_xlog directory are deleted from data directory of preferred primary of content {content_ids}')
+@when('all files in pg_xlog directory are deleted from data directory of preferred primary of content {content_ids}')
 def impl(context, content_ids):
     all_segments = GpArray.initFromCatalog(dbconn.DbURL()).getDbList()
     segments = [seg for seg in all_segments if seg.getSegmentPreferredRole() == ROLE_PRIMARY and
@@ -1435,11 +1441,12 @@ def stop_segments(context, where_clause):
         # Thus, need to add pg_ctl to the path when ssh'ing to a demo cluster.
         subprocess.check_call(['ssh', seg.getSegmentHostName(),
                                'source %s/greengage_path.sh && pg_ctl stop -m fast -D %s -w -t 120' % (
-                                   pipes.quote(os.environ.get("GPHOME")), pipes.quote(seg.getSegmentDataDirectory()))
+                                   quote(os.environ.get("GPHOME")), quote(seg.getSegmentDataDirectory()))
                                ])
 
 
 @given('user immediately stops all {segment_type} processes for content {content}')
+@when('user immediately stops all {segment_type} processes for content {content}')
 @then('user immediately stops all {segment_type} processes for content {content}')
 def stop_all_primary_or_mirror_segments(context, segment_type, content):
     if segment_type not in ("primary", "mirror"):
@@ -1469,7 +1476,7 @@ def stop_segments_immediate(context, where_clause):
         # Thus, need to add pg_ctl to the path when ssh'ing to a demo cluster.
         subprocess.check_call(['ssh', seg.getSegmentHostName(),
                                'source %s/greengage_path.sh && pg_ctl stop -m immediate -D %s -w' % (
-                                   pipes.quote(os.environ.get("GPHOME")), pipes.quote(seg.getSegmentDataDirectory()))
+                                   quote(os.environ.get("GPHOME")), quote(seg.getSegmentDataDirectory()))
                                ])
 
 @given('user can start transactions')
@@ -4676,3 +4683,28 @@ def impl(context):
 def impl(context, second):
 	cmd = Command(name='psql', cmdStr="-c 'SELECT * from generate_series(1, %s) a where pg_sleep(1) is not null;'" % second)
 	cmd.runNoWait()
+
+@given('the user creates an event trigger {trigger_name}')
+def impl(context, trigger_name):
+    func_name = "%s_fn" % trigger_name
+    with dbconn.connect(dbconn.DbURL(dbname=context.dbname), unsetSearchPath=False) as conn:
+        sql = """CREATE OR REPLACE FUNCTION %s()
+RETURNS event_trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE NOTICE 'Event trigger %s_fn fired after DDL command';
+END;
+$$;
+""" % (func_name, trigger_name)
+
+        dbconn.execSQL(conn, sql)
+        sql = "CREATE EVENT TRIGGER %s ON ddl_command_start EXECUTE PROCEDURE %s();" % (trigger_name, func_name)
+        dbconn.execSQL(conn, sql)
+        conn.commit()
+
+@given('verify that event trigger {trigger_name} exists')
+def impl(context, trigger_name):    
+    with dbconn.connect(dbconn.DbURL(dbname=context.dbname), unsetSearchPath=False) as conn:
+        sql = "SELECT evtname FROM pg_event_trigger WHERE evtname = '%s';" % trigger_name
+        cursor = dbconn.execSQL(conn, sql)
+        assert cursor.rowcount == 1

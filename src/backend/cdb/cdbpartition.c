@@ -192,10 +192,6 @@ static int atpxPart_validate_spec(
 
 static void atpxSkipper(PartitionNode *pNode, int *skipped);
 
-static List *build_rename_part_recurse(PartitionRule *rule, const char *old_parentname,
-						  const char *new_parentname,
-						  int *skipped);
-
 static PgPartRule *get_pprule_from_ATC(Relation rel, AlterTableCmd *cmd);
 
 static List *get_partition_rules(PartitionNode *pn);
@@ -1930,6 +1926,78 @@ del_part_template(Oid rootrelid, int16 parlevel, Oid parent)
 	return 1;
 }								/* end del_part_template */
 
+/*
+ * inherit_bound_collations
+ *   Give the boundaries of a new partition rule the collation of the
+ *   boundaries of an existing rule of the same partitioning level and parent.
+ *
+ * Tables created by older versions store the boundaries with the database
+ * default collation instead of the key's, and compare them using it. A
+ * partition added to such a table must use the same collation, so that all
+ * boundaries of a level are compared the same way.
+ */
+static void
+inherit_bound_collations(Oid paroid, Oid parentoid, PartitionByType parttype,
+						 Node *rangestart, Node *rangeend, List *listvalues)
+{
+	Relation	rel;
+	ScanKeyData scankey[2];
+	SysScanDesc sscan;
+	HeapTuple	tuple;
+	List	   *sibvals = NIL;
+	ListCell   *lc;
+	int			keyno;
+
+	rel = heap_open(PartitionRuleRelationId, AccessShareLock);
+	ScanKeyInit(&scankey[0], Anum_pg_partition_rule_paroid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(paroid));
+	ScanKeyInit(&scankey[1], Anum_pg_partition_rule_parparentrule,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(parentoid));
+	sscan = systable_beginscan(rel, PartitionRuleParoidParparentruleParruleordIndexId, true,
+							   NULL, 2, scankey);
+	while (HeapTupleIsValid(tuple = systable_getnext(sscan)))
+	{
+		PartitionRule *sibling = ruleMakePartitionRule(tuple);
+
+		if (parttype == PARTTYP_RANGE)
+			sibvals = (List *) (sibling->parrangestart ? sibling->parrangestart :
+								sibling->parrangeend);
+		else if (sibling->parlistvalues)
+			sibvals = linitial(sibling->parlistvalues);
+		if (sibvals)
+			break;
+	}
+	systable_endscan(sscan);
+	heap_close(rel, AccessShareLock);
+
+	/*
+	 * sibvals has one Const per partitioning key column: the START or END of
+	 * a range, or one value tuple of a list, whose key may have several
+	 * columns.
+	 */
+	keyno = 0;
+	foreach(lc, sibvals)
+	{
+		Oid			collation = ((Const *) lfirst(lc))->constcollid;
+		ListCell   *lcvals;
+
+		if (parttype == PARTTYP_RANGE)
+		{
+			if (rangestart)
+				((Const *) list_nth((List *) rangestart, keyno))->constcollid = collation;
+			if (rangeend)
+				((Const *) list_nth((List *) rangeend, keyno))->constcollid = collation;
+		}
+		else
+		{
+			foreach(lcvals, listvalues)
+				((Const *) list_nth((List *) lfirst(lcvals), keyno))->constcollid = collation;
+		}
+		keyno++;
+	}
+}
 
 /*
  * add_part_to_catalog() - add a partition to the catalog
@@ -2201,6 +2269,10 @@ add_part_to_catalog(Oid relid, PartitionBy *pby,
 			systable_endscan(sscan);
 			heap_close(partrulerel, AccessShareLock);
 		}
+
+		if (!bTemplate_Only && !el->isDefault)
+			inherit_bound_collations(paroid, parentoid, pby->partType,
+									 rangestart, rangeend, (List *) listvalues);
 
 		rule->paroid = paroid;
 		rule->parchildrelid = relid;
@@ -3930,14 +4002,15 @@ magic_expr_to_datum(Relation rel, PartitionNode *partnode,
 
 			if (lhsid != c1->consttype)
 			{
-				/* see coerce_partition_value_to_const */
+				/* see coerce_partition_value_to_collated_const */
 				Node	   *out;
 
-				out = coerce_partition_value_to_const(NULL,
-													  n1,
-													  lhsid,
-													  attribute->atttypmod,
-													  char_to_parttype(partnode->part->parkind));
+				out = coerce_partition_value_to_collated_const(NULL,
+															   n1,
+															   lhsid,
+															   attribute->atttypmod,
+															   char_to_parttype(partnode->part->parkind),
+															   attribute->attcollation);
 				if (!out)
 					ereport(ERROR,
 							(errcode(ERRCODE_DATATYPE_MISMATCH),
@@ -5324,6 +5397,35 @@ apply_template_storage_encodings(CreateStmt *ct, Oid relid, Oid paroid,
 }
 
 /*
+ * get_partition_bound_collation
+ *   Return the collation stored with the boundaries of the existing
+ *   partitions of a partitioning level for the given key column, or
+ *   InvalidOid if there are none.
+ */
+static Oid
+get_partition_bound_collation(PartitionNode *pNode, int keyno)
+{
+	ListCell   *lc;
+
+	foreach(lc, pNode->rules)
+	{
+		PartitionRule *rule = (PartitionRule *) lfirst(lc);
+		List	   *vals;
+
+		if (pNode->part->parkind == 'r')
+			vals = (List *) (rule->parrangestart ? rule->parrangestart :
+							 rule->parrangeend);
+		else
+			vals = rule->parlistvalues ? linitial(rule->parlistvalues) : NIL;
+
+		if (list_length(vals) > keyno)
+			return ((Const *) list_nth(vals, keyno))->constcollid;
+	}
+
+	return InvalidOid;
+}
+
+/*
  * atpxPart_validate_spec: kludge up a PartitionBy statement and use
  * validate_partition_spec to transform and validate a partition
  * boundary spec.
@@ -5351,8 +5453,35 @@ atpxPart_validate_spec(PartitionBy *pBy,
 
 	int			result;
 	PartitionNode *pNode_tmpl = NULL;
+	int			keyno;
 
 	Assert(pNode != NULL && pNode->part != NULL);
+
+	/*
+	 * Tables created by older versions store the boundaries with the database
+	 * default collation instead of the key's, and compare them using it. Give
+	 * new boundaries of an existing level the collation of the existing ones,
+	 * so that all boundaries of the level are compared the same way.
+	 */
+	for (keyno = 0; keyno < pNode->part->parnatts; keyno++)
+	{
+		Oid			boundcoll = get_partition_bound_collation(pNode, keyno);
+		char	   *attname;
+		ListCell   *lc;
+
+		if (!OidIsValid(boundcoll))
+			continue;
+
+		attname = get_attname(pNode->part->parrelid,
+							  pNode->part->paratts[keyno]);
+		foreach(lc, schema)
+		{
+			ColumnDef  *def = (ColumnDef *) lfirst(lc);
+
+			if (strcmp(def->colname, attname) == 0)
+				def->collOid = boundcoll;
+		}
+	}
 
 	spec->partElem = list_make1(pelem);
 
@@ -7560,6 +7689,122 @@ atpxRenameList(PartitionNode *pNode,
 
 	return l1;
 }								/* end atpxRenameList */
+
+/*
+ * Recover CREATE's label from the physical name. Anonymous partitions have
+ * no catalog name: the numeric (or ADD PARTITION's r-prefixed) identifier
+ * survives in the label even when the parent prefix has been shortened.
+ */
+static char *
+partition_rename_label(const char *parent, const char *depth,
+					   const char *relname, const char *parname)
+{
+	const char *marker;
+
+	for (marker = relname; (marker = strstr(marker, "_prt_")) != NULL; marker++)
+	{
+		const char *label = marker + 1;
+		const char *suffix = marker + 5;
+		char	   *expected;
+		bool		matches;
+
+		if (parname && *parname)
+		{
+			size_t		len = strlen(parname);
+
+			if (strncmp(suffix, parname, len) != 0)
+				continue;
+			suffix += len;
+			/* ChooseRelationName may append a positive collision counter. */
+			if (*suffix == '0')
+				continue;
+		}
+		else
+		{
+			if (*suffix == 'r')
+				suffix++;
+			if (!*suffix)
+				continue;
+		}
+
+		if (suffix[strspn(suffix, "0123456789")] != '\0' ||
+			strlen(label) > NAMEDATALEN - 4)
+			continue;
+
+		expected = makeObjectName(parent, depth, label);
+		matches = strcmp(expected, relname) == 0;
+		pfree(expected);
+		if (matches)
+			return parname && *parname ? psprintf("prt_%s", parname) :
+				pstrdup(label);
+	}
+
+	return NULL;
+}
+
+static void
+rename_partition_rule(PartitionRule *rule, const char *depth,
+					  const char *old_parent, const char *new_parent,
+					  ProcessUtilityContext context,
+					  int *renamed, int *skipped)
+{
+	Oid			relid = rule->parchildrelid;
+	Oid			namespaceid = get_rel_namespace(relid);
+	char	   *oldname = get_rel_name(relid);
+	char	   *label;
+	char	   *newname;
+
+	if (!oldname)
+		elog(ERROR, "cache lookup failed for relation %u", relid);
+
+	label = partition_rename_label(old_parent, depth, oldname, rule->parname);
+	if (!label)
+	{
+		(*skipped)++;
+		atpxSkipper(rule->children, skipped);
+		return;
+	}
+
+	newname = ChooseRelationNameForRename(new_parent, depth, label,
+										  namespaceid, relid);
+	if (strcmp(newname, oldname) != 0)
+	{
+		RenameStmt *stmt = makeNode(RenameStmt);
+
+		stmt->renameType = OBJECT_TABLE;
+		stmt->relation = makeRangeVar(get_namespace_name(namespaceid),
+									  oldname, -1);
+		stmt->newname = newname;
+		stmt->bAllowPartn = true;
+		ProcessUtility((Node *) stmt, synthetic_sql, context,
+					   NULL, None_Receiver, NULL);
+		(*renamed)++;
+	}
+
+	RenamePartitionChildren(rule->children, oldname, newname, context,
+								renamed, skipped);
+}
+
+/* Rename each child before choosing the next name so collisions are visible. */
+void
+RenamePartitionChildren(PartitionNode *pNode, const char *old_parent,
+						const char *new_parent, ProcessUtilityContext context,
+						int *renamed, int *skipped)
+{
+	char		depth[NAMEDATALEN];
+	ListCell   *lc;
+
+	if (!pNode)
+		return;
+
+	snprintf(depth, sizeof(depth), "%d", pNode->part->parlevel + 1);
+	foreach(lc, pNode->rules)
+		rename_partition_rule(lfirst(lc), depth, old_parent, new_parent,
+							  context, renamed, skipped);
+	if (pNode->default_part)
+		rename_partition_rule(pNode->default_part, depth, old_parent, new_parent,
+							  context, renamed, skipped);
+}
 
 /* Construct the PgPartRule for a branch of a partitioning hierarchy.
  *
